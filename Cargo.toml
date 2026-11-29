@@ -1,0 +1,13 @@
+[package]
+name = "pd_explorer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+clarabel = "0.11.1"
+eframe = "0.37"
+egui_plot = "0.38.0"
+libm = "0.2.16"
+num-complex = "0.4.6"
+realfft = "3.5.1"
