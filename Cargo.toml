@@ -6,8 +6,20 @@ license = "MIT"
 
 [dependencies]
 clarabel = "0.11.1"
-eframe = "0.37"
+# Its default features, but drawn with OpenGL, which a browser has too (as WebGL).  On the desktop
+# the lock and bin icons come from the system's fonts.
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
 egui_plot = "0.38.0"
 libm = "0.2.16"
 num-complex = "0.4.6"
 realfft = "3.5.1"
+
+# For the desktop build: winit's default features, which eframe turns on only with its own.  They
+# give the window its usual title bar under Wayland.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+winit = "0.30"
+
+# For the browser build (web/build.sh).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["MessageEvent", "Worker"] }

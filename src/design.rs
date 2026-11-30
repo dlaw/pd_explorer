@@ -129,6 +129,66 @@ impl Solution {
     }
 }
 
+/// Jobs and their outcomes as plain numbers, which is how a web page passes them to and from the
+/// workers that run its designs.
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod wire {
+    use super::*;
+
+    pub fn job(spec: Spec, taps: usize, limit: bool, fine: bool) -> Vec<f64> {
+        let (taps, limit, fine) = (taps as f64, limit as u8 as f64, fine as u8 as f64);
+        vec![
+            spec.wlo, spec.theta, spec.whi, spec.hmax, spec.delay, taps, limit, fine,
+        ]
+    }
+
+    /// Runs a job.  Its outcome is the solution's numbers, or for a failure a single one.
+    pub fn run(job: &[f64]) -> Vec<f64> {
+        let &[wlo, theta, whi, hmax, delay, taps, limit, fine] = job else {
+            panic!("not a job");
+        };
+        let spec = Spec {
+            wlo,
+            theta,
+            whi,
+            hmax,
+            delay,
+        };
+        match design(spec, taps as usize, limit != 0.0, fine != 0.0, || false) {
+            Ok(s) => {
+                let tails = s.tails.iter();
+                let tails = tails.flat_map(|(t, c)| [t.w0, t.phi, t.q, t.li.s, *c]);
+                let head = [s.delay, s.warp, s.h.len() as f64];
+                (head.into_iter().chain(s.h).chain(s.fir).chain(tails)).collect()
+            }
+            Err(Failure::Infeasible) => vec![0.0],
+            Err(_) => vec![1.0],
+        }
+    }
+
+    pub fn outcome(wire: &[f64]) -> Result<Solution, Failure> {
+        match *wire {
+            [delay, warp, taps, ref rest @ ..] => {
+                let (h, rest) = rest.split_at(taps as usize);
+                let (fir, tails) = rest.split_at(taps as usize);
+                let tail = |&[w0, phi, q, s, amplitude]: &[f64; 5]| {
+                    let li = Polylog::new(s);
+                    (Tail { w0, phi, q, li }, amplitude)
+                };
+                Ok(Solution {
+                    h: h.to_vec(),
+                    delay,
+                    warp,
+                    tails: tails.as_chunks().0.iter().map(tail).collect(),
+                    fir: fir.to_vec(),
+                })
+            }
+            [0.0] => Err(Failure::Infeasible),
+            _ => Err(Failure::Numerical),
+        }
+    }
+}
+
 /// The frequency warp tan(p/2) = r tan(w/2) of [0, pi] onto itself, which stretches the low
 /// frequencies by r; 1/r undoes it.  It belongs to the discrete Laguerre functions whose pole a has
 /// (1 + a) / (1 - a) = r: an orthonormal basis of the causal sequences, whose k-th function has the
@@ -1255,6 +1315,30 @@ mod tests {
                 assert!(!band || behind == 0.0, "{sp:?}: {behind}");
             }
         }
+    }
+
+    /// A design comes back from a web worker as it went in.
+    #[test]
+    fn wire_round_trips() {
+        for (sp, taps, limit) in [
+            (spec(0.01, 30.0, 0.05, 3.5, 0.5), 32, true),
+            (spec(1e-4, 45.0, 0.3, NONE, 0.0), 12, true),
+            (spec(0.01, 30.0, 0.05, NONE, 1.0), 64, false),
+        ] {
+            let direct = design(sp, taps, limit, false, || false).unwrap();
+            let sent = wire::outcome(&wire::run(&wire::job(sp, taps, limit, false))).unwrap();
+            assert_eq!(direct.h, sent.h);
+            assert_eq!(direct.singularities().count(), sent.singularities().count());
+            for k in 0..=200 {
+                let w = PI * 10f64.powf(-0.03 * k as f64);
+                assert_eq!(direct.response(w), sent.response(w), "{sp:?} at {w}");
+            }
+        }
+        let low = wire::job(spec(0.5, 30.0, 0.75, 1.1, 0.0), 64, false, true);
+        assert_eq!(
+            wire::outcome(&wire::run(&low)).err(),
+            Some(Failure::Infeasible)
+        );
     }
 
     /// Plain FIR designs approach the limit from above, as 1 / taps.

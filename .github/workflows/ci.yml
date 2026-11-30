@@ -1,0 +1,54 @@
+# Builds pd_explorer for the desktop and for the browser.  From the main branch, the browser build
+# is then published with GitHub Pages, whose source in the repository's settings has to be "GitHub
+# Actions".
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust, with the browser target
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      # The wasm-bindgen tool, which web/build.sh builds when it is missing.  This step comes
+      # after rust-cache, which does not keep the tool.
+      - uses: actions/cache@v6
+        with:
+          path: target/web-tools
+          key: web-tools-${{ hashFiles('Cargo.lock') }}
+      - name: Build for the desktop
+        run: cargo build --release --locked
+      - name: Build for the browser
+        run: web/build.sh
+      # Alone in a folder, since a whole folder is published.
+      - name: Set the page apart
+        run: mkdir site && cp index.html site/
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

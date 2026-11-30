@@ -1,0 +1,70 @@
+<!doctype html>
+<!-- The page of the browser build.  build.sh puts the program into it, in place of the two
+     marked lines, to make one file that also runs when it is opened from disk. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PD filter explorer</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #status { position: absolute; top: 45%; width: 100%; margin: 0; text-align: center;
+            color: #ccc; font: 16px sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<p id="status">Loading…</p>
+
+<!-- The loader that wasm-bindgen writes for the program.  It defines wasm_bindgen. -->
+<script id="loader">
+//GLUE
+</script>
+
+<!-- The program itself, in base64. -->
+<script id="program" type="application/octet-stream">
+//WASM
+</script>
+
+<script>
+// What a worker runs after the loader.  The first message it gets is the program, and the rest are
+// jobs.
+function worker() {
+  let ready;
+  self.onmessage = async (event) => {
+    if (ready) {
+      await ready;
+      self.postMessage(wasm_bindgen.run_design(event.data));
+    } else {
+      ready = wasm_bindgen({ module_or_path: event.data });
+    }
+  };
+}
+
+(async () => {
+  const status = document.getElementById("status");
+  try {
+    const base64 = document.getElementById("program").textContent;
+    const program = await WebAssembly.compileStreaming(fetch("data:application/wasm;base64," + base64));
+
+    // A page opened from disk may not load a worker from a file, but it may from a Blob.  Nor can
+    // such a worker fetch anything, so it gets the loader's text here and the program by message.
+    const source = document.getElementById("loader").textContent + "\n(" + worker + ")();";
+    const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+    globalThis.pdNewWorker = () => {
+      const made = new Worker(url);
+      made.postMessage(program);
+      return made;
+    };
+
+    await wasm_bindgen({ module_or_path: program });
+    status.remove();
+  } catch (error) {
+    status.textContent = "This page could not start: " + error;
+  }
+})();
+</script>
+</body>
+</html>
