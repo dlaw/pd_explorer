@@ -20,6 +20,6 @@ We want high gain at low frequencies and low gain at high frequencies. Unfortuna
 
 ## AI disclosure
 
-This README document was written by the author with no AI assistance. The toolkit selection (eframe + clarabel), constraint formulation, optimization algorithm (frequency exchange method on convex constraints), and GUI layout were conceived by the author.
+This README document was written by the author with no AI assistance. The toolkit selection, constraint formulation, high-level optimization algorithm (frequency exchange method on convex constraints), and GUI layout were conceived by the author.
 
 The implementation is entirely written by AI. Although the author has substantially steered the direction of the AI through numerous revisions, the generated code and documentation have not been completely reviewed. The AI has already been caught making several serious math errors.

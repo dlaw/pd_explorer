@@ -33,8 +33,7 @@ impl Worker {
         std::thread::spawn(move || {
             // Until the worker is dropped, which closes the channel.
             for (spec, taps, limit, fine) in inbox {
-                let stopped = stopped.clone();
-                let cancelled = move || stopped.load(Relaxed);
+                let cancelled = || stopped.load(Relaxed);
                 let _ = outbox.send(design::design(spec, taps, limit, fine, cancelled));
                 ctx.request_repaint();
             }

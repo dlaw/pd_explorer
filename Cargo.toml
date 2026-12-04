@@ -5,7 +5,6 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
-clarabel = "0.11.1"
 # Its default features, but drawn with OpenGL, which a browser has too (as WebGL).  On the desktop
 # the lock and bin icons come from the system's fonts.
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "system_fonts", "wayland", "x11"] }
