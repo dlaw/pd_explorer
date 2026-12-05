@@ -21,7 +21,12 @@ pub fn run(app: eframe::AppCreator<'static>) -> eframe::Result {
             .expect("the page has no canvas");
         wasm_bindgen_futures::spawn_local(async move {
             let runner = eframe::WebRunner::new();
-            let started = runner.start(canvas, Default::default(), app).await;
+            // No dithering, which would add up over the layers of a fillet's band.
+            let options = eframe::WebOptions {
+                dithering: false,
+                ..Default::default()
+            };
+            let started = runner.start(canvas, options, app).await;
             started.expect("the app failed to start");
         });
     }

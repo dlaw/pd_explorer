@@ -12,6 +12,7 @@ pub fn run(app: eframe::AppCreator<'static>) -> eframe::Result {
     let viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
     let options = eframe::NativeOptions {
         viewport,
+        dithering: false, // which would add up over the layers of a fillet's band
         ..Default::default()
     };
     eframe::run_native("PD filter explorer", options, app)

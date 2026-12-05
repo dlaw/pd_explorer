@@ -1,13 +1,19 @@
-//! The panel of filters: each one's row of parameters and its stem plot, the count of pending
-//! designs, and the window of exported coefficients.
+//! The panel of filters: each one's row of parameters and its stem plot, the problem that they
+//! solve, the count of pending designs, and the window of exported coefficients.
 
-use crate::{App, Filter, GAP, GRID, THETA, X_MIN, design, outline, rounded, trimmed, zero_line};
+use crate::{
+    App, Filter, GAP, GRID, J, THETA, X_MIN, design, outline, rounded, trimmed, zero_line,
+};
 use eframe::egui::{self, Align, Color32, Layout, Vec2};
 use egui_plot::{AxisHints, GridInput, GridMark, Plot, Points};
 use std::ops::RangeInclusive;
 
 const WARN: Color32 = Color32::from_rgb(255, 110, 90);
 const SPINNER_DELAY: f64 = 0.05; // seconds a design must be pending before the spinner shows
+// The typeset problem's outlines, which dvisvgm made from src/problem.tex: a path for each glyph
+// and a rect for each rule, in the page's points.
+const PROBLEM: &str = include_str!("problem.svg");
+const PROBLEM_SCALE: f32 = 1.5; // points of the screen to one of the page's
 // Tooltips.
 const HMAX_TIP: &str = "Magnitude limit at all frequencies. Type a number to set one (slower \
     designs), or ∞ or nothing to remove it.";
@@ -16,8 +22,11 @@ const NUMERICAL_TIP: &str = "The solver couldn't produce a design that reliably 
     near the edge of feasibility, or with coefficients too large to compute accurately (few taps \
     at very low frequencies). Nudge a parameter or add taps. The plots show the last feasible \
     design, faded.";
-const INFEASIBLE_TIP: &str = "No filter meets every limit. Raise Hmax, add taps, lower θmin, or \
-    narrow flo to fhi. The plots show the last feasible design, faded.";
+const INFEASIBLE_TIP: &str = "No filter was found that meets every limit. Raise Hmax or J, add \
+    taps, lower θ or shorten the delay. The plots show the last design, faded.";
+const J_TIP: &str = "The filter is stable in a loop with any plant whose gain is below 1 / (J f²) \
+    and whose phase is between -180° and 0°, with a margin of sin θ. The bright edge of \
+    the band on the gain plot is (1 - sin θ) J f²: a gain below it is stable at any phase.";
 
 impl Filter {
     /// The row of parameter boxes.  Returns whether to redesign, finely if the edit is finished
@@ -34,16 +43,15 @@ impl Filter {
                 redesign = Some(!r.dragged());
             }
         };
-        let [flo, fhi] = &mut self.band;
-        edited(&log_value(ui, ("f", "lo"), flo, X_MIN..=*fhi));
+        edited(&log_value(ui, ("f", "c"), &mut self.fc, X_MIN..=0.0));
         let theta = egui::DragValue::new(&mut self.theta)
             .range(THETA)
             .speed(0.1)
             .fixed_decimals(1)
             .custom_formatter(trimmed(1))
             .suffix("°");
-        edited(&parameter(ui, ("θ", "min"), "88.8°", theta));
-        edited(&log_value(ui, ("f", "hi"), fhi, *flo..=0.0));
+        edited(&parameter(ui, ("θ", ""), "88.8°", theta));
+        edited(&log_value(ui, ("J", ""), &mut self.j, J).on_hover_text(J_TIP));
         let mut v = 10f64.powf(self.hmax);
         let speed = if v.is_finite() { v * 0.003 } else { 0.0 };
         let hmax = egui::DragValue::new(&mut v)
@@ -92,6 +100,7 @@ impl Filter {
             .formatter(tick)
             .label_spacing(24.0..=32.0);
         let y_axis = AxisHints::new_y()
+            .label("h[n]")
             .formatter(tick)
             .label_spacing(12.0..=16.0);
         let stem = Plot::new(("stem", id))
@@ -116,7 +125,7 @@ impl Filter {
         let frame = *stem.transform.frame();
         outline(ui, frame);
         let failure = match self.failure {
-            Some(design::Failure::Infeasible) => Some(("infeasible", INFEASIBLE_TIP)),
+            Some(design::Failure::Infeasible) => Some(("no design found", INFEASIBLE_TIP)),
             Some(design::Failure::Numerical) => Some(("solver failed", NUMERICAL_TIP)),
             _ => None,
         };
@@ -167,47 +176,70 @@ enum Action {
 }
 
 impl App {
-    /// Each filter's parameters and stem plot.  Returns the panel's area.
+    /// Each filter's parameters and stem plot.
+    fn rows(&mut self, ui: &mut egui::Ui) {
+        let (mut duplicate, mut delete) = (None, None);
+        for i in 0..self.filters.len() {
+            let f = &mut self.filters[i];
+            let (redesign, deleted) = ui.horizontal_wrapped(|ui| f.edit(ui)).inner;
+            match f.stem_plot(ui, i) {
+                Some(Action::Export(title, text)) => self.export = Some((title, text)),
+                Some(Action::Duplicate) => duplicate = Some(i),
+                Some(Action::Delete) => delete = Some(i),
+                None => {}
+            }
+            if let Some(fine) = redesign {
+                self.launch(i, fine);
+            }
+            if deleted {
+                delete = Some(i);
+            }
+            ui.separator();
+        }
+        if let Some(i) = duplicate {
+            self.duplicate(i);
+        }
+        if let Some(i) = delete {
+            self.remove(i);
+        }
+    }
+
+    /// The optimization problem, typeset, no wider than the panel.  Its outlines are filled again
+    /// whenever its width in pixels changes, so that it is sharp at any scale.
+    fn problem(&mut self, ui: &mut egui::Ui) {
+        let scale = ui.pixels_per_point();
+        let width = (PROBLEM_SCALE * view()[2] as f32).min(ui.available_width());
+        let width = ((width * scale).round() as usize).max(1);
+        if self.problem.as_ref().is_none_or(|t| t.size()[0] != width) {
+            let texture = ui
+                .ctx()
+                .load_texture("problem", typeset(width), Default::default());
+            self.problem = Some(texture);
+        }
+        let texture = self.problem.as_ref().unwrap();
+        ui.image((texture.id(), texture.size_vec2() / scale));
+    }
+
+    /// The filters, in a list that scrolls, over the problem that they solve.  Returns the list's
+    /// area.
     pub(super) fn filters_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
-        let rows = |ui: &mut egui::Ui| {
-            let (mut duplicate, mut delete) = (None, None);
-            for i in 0..self.filters.len() {
-                let f = &mut self.filters[i];
-                let (redesign, deleted) = ui.horizontal_wrapped(|ui| f.edit(ui)).inner;
-                match f.stem_plot(ui, i) {
-                    Some(Action::Export(title, text)) => self.export = Some((title, text)),
-                    Some(Action::Duplicate) => duplicate = Some(i),
-                    Some(Action::Delete) => delete = Some(i),
-                    None => {}
-                }
-                if let Some(fine) = redesign {
-                    self.launch(i, fine);
-                }
-                if deleted {
-                    delete = Some(i);
-                }
-                ui.separator();
-            }
-            if let Some(i) = duplicate {
-                self.duplicate(i);
-            }
-            if let Some(i) = delete {
-                self.remove(i);
-            }
-        };
         // Wide enough for a row of parameters on one line.  A window narrower than the usual 1280
         // gives it the same share of its width, so that the plots are in view too.
         let width = 672.0 * (ui.available_width() / 1280.0).min(1.0);
         let panel = egui::Panel::right("filters")
             .resizable(true)
             .default_size(width);
-        (panel.show(ui, |ui| egui::ScrollArea::vertical().show(ui, rows)))
-            .response
-            .rect
+        let contents = |ui: &mut egui::Ui| {
+            egui::Panel::bottom("problem").show(ui, |ui| self.problem(ui));
+            let list = ui.available_rect_before_wrap();
+            egui::ScrollArea::vertical().show(ui, |ui| self.rows(ui));
+            list
+        };
+        panel.show(ui, contents).inner
     }
 
     /// Filters whose design or limit has been pending a while, counted in an overlay at the bottom
-    /// right of the stem area so that it never moves anything else.
+    /// right of the list of filters, `area`, so that it never moves anything else.
     pub(super) fn spinner(&self, area: egui::Rect) {
         let ctx = &self.ctx;
         let now = ctx.input(|i| i.time);
@@ -267,6 +299,44 @@ impl App {
             }
         }
     }
+}
+
+/// The value of an attribute in the text of one of `PROBLEM`'s tags.
+fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let value = tag.split_once(&format!(" {name}='"))?.1;
+    Some(value.split_once('\'')?.0)
+}
+
+/// The typeset problem's left, top, width and height in the page's points, with a point to spare
+/// all round.
+fn view() -> [f64; 4] {
+    let mut view = attribute(PROBLEM, "viewBox").unwrap().split(' ');
+    let [x, y, w, h] = [(); 4].map(|_| view.next().unwrap().parse::<f64>().unwrap());
+    [x - 1.0, y - 1.0, w + 2.0, h + 2.0]
+}
+
+/// The typeset problem in white on a clear image `width` pixels wide.
+fn typeset(width: usize) -> egui::ColorImage {
+    use vello_cpu::color::{OpaqueColor, Srgb};
+    use vello_cpu::kurbo::{Affine, BezPath, Rect};
+    let [left, top, wide, high] = view();
+    let scale = width as f64 / wide;
+    let height = (high * scale).ceil() as usize;
+    let mut context = vello_cpu::RenderContext::new(width as u16, height as u16);
+    context.set_transform(Affine::scale(scale) * Affine::translate((-left, -top)));
+    context.set_paint(OpaqueColor::<Srgb>::WHITE);
+    for tag in PROBLEM.split('<') {
+        if let Some(outline) = attribute(tag, "d") {
+            context.fill_path(&BezPath::from_svg(outline).unwrap());
+        } else if tag.starts_with("rect") {
+            let side = |name: &str| attribute(tag, name).unwrap().parse::<f64>().unwrap();
+            let (x, y) = (side("x"), side("y"));
+            context.fill_rect(&Rect::new(x, y, x + side("width"), y + side("height")));
+        }
+    }
+    let mut image = vello_cpu::Pixmap::new(width as u16, height as u16);
+    context.render(&mut image, &mut vello_cpu::Resources::new());
+    egui::ColorImage::from_rgba_premultiplied([width, height], image.data_as_u8_slice())
 }
 
 /// Grid for a stem plot axis: a single level, the finest 1-2-5 step of at least `min_step` that is

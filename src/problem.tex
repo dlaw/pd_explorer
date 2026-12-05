@@ -1,0 +1,21 @@
+% The optimization problem as the app shows it, from the outlines in src/problem.svg.  To make
+% those again:
+%   latex problem.tex
+%   dvisvgm --no-fonts=1 --exact-bbox --precision=2 problem.dvi
+% which writes a path for each glyph and a rect for each rule: all that the app reads.
+\documentclass{article}
+\usepackage{amsmath}
+\pagestyle{empty}
+\newcommand{\abs}[1]{\lvert #1 \rvert}
+\begin{document}
+$\begin{array}{@{}l@{\qquad}l@{}}
+  \multicolumn{2}{@{}l@{}}{\displaystyle
+    H(f) = \sum_{n=0}^{N-1} h[n]\, e^{-j\pi f\,(n + t_d)}} \\[14pt]
+  \multicolumn{2}{@{}l@{}}{\displaystyle
+    \min_{h}\ \sum_{n=0}^{N-1} h[n]^2 \quad \text{subject to}} \\[16pt]
+  \quad \operatorname{Re} H(f) \ge 1 & \text{for } 0 \le f \le f_c \\[6pt]
+  \quad \abs{1 + G \cdot H(f)} \ge \sin\theta & \text{for } f_c \le f \le 1,\enspace
+    \operatorname{Im} G < 0,\enspace \abs{G} < \dfrac{1}{J f^2} \\[6pt]
+  \quad \abs{H(f)} \le H_{\max} & \text{for } 0 \le f \le 1
+\end{array}$
+\end{document}

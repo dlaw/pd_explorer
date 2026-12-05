@@ -2144,6 +2144,7 @@ dependencies = [
  "libm",
  "num-complex",
  "realfft",
+ "vello_cpu",
  "wasm-bindgen-futures",
  "web-sys",
  "winit",

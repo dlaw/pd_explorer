@@ -1,10 +1,15 @@
 //! Interactive design-space explorer for minimum-energy FIR proportional-derivative filters.
 //!
-//! Each filter has Re H >= 1 below f_lo and phase >= θ_min from f_lo to f_hi, shown on the phase
-//! plot as a hatched keep-out region whose top corners are (f_lo, θ_min) and (f_hi, θ_min), and
-//! optionally |H| <= H_max, a hatched line on the magnitude plot.  Both floors, and the plotted
-//! phase, are of the filter followed by its delay.  Each filter is drawn with its infinite-tap
-//! limit, dotted.  The taps and delay sliders set every unlocked filter.
+//! Each filter has Re H >= 1 below f_c, and from f_c up is robustly stable: |1 + G H| >= sin θ for
+//! every plant G with Im G < 0 and |G| < 1 / (J f²).  That holds a response's phase to θ or more
+//! (the cone) until its gain has come down to nearly (1 - sin θ) J f², and frees it when the gain
+//! is within that (the disc).  Between the two is the fillet, which each plot shades: the
+//! magnitude plot from the disc's radius, where the band is brightest, up to the gain at which the
+//! cone's edge takes over, and the phase plot from θ, where it is brightest, down to 0°, from the
+//! handle at (f_c, θ) to Nyquist.  Optionally |H| <= H_max, a hatched line on the magnitude plot.
+//! The gain floor, stability and the plotted phase are of the filter followed by its delay.  Each
+//! filter is drawn with its infinite-tap limit, dotted.  The taps and delay sliders set every
+//! unlocked filter.  The problem itself is shown under the filters, typeset.
 
 mod design;
 mod panel;
@@ -23,8 +28,10 @@ use task::Task;
 
 const X_MIN: f64 = -8.0; // plotted frequencies span 10^X_MIN .. 1 times Nyquist
 const DEFAULT_X: (f64, f64) = (-3.0, 0.0);
-// f_lo = 0.01, f_hi = 0.05 (log10 0.05 = -1.30103)
-const DEFAULT_BAND: [f64; 2] = [-2.0, -1.3010299956639813];
+const DEFAULT_FC: f64 = -2.0; // log10 f_c of the starting filter
+// How far above f_c the disc's radius is 1, in decades, for the starting filter: 5 times.
+const DEFAULT_REACH: f64 = 0.6989700043360187;
+const J: RangeInclusive<f64> = -4.0..=20.0; // range of log10 J
 const THETA: RangeInclusive<f64> = 0.5..=89.5;
 const DELAY: RangeInclusive<f64> = 0.0..=2.0; // the delay slider's range, in samples
 const GRID: Color32 = Color32::from_gray(140);
@@ -38,13 +45,14 @@ type Design = Result<design::Solution, design::Failure>;
 
 #[derive(Default)]
 struct Filter {
-    band: [f64; 2], // log10 f_lo, log10 f_hi, relative to Nyquist
-    theta: f64,     // θ_min in degrees
-    hmax: f64,      // log10 H_max; infinite (the default, and fastest) for no limit
+    fc: f64,    // log10 f_c, relative to Nyquist
+    theta: f64, // θ in degrees
+    j: f64,     // log10 J
+    hmax: f64,  // log10 H_max; infinite (as a new filter has it, and fastest) for no limit
     color: Color32,
     taps: usize,
     delay: f64,   // in samples
-    locked: bool, // ignores the sliders, and its corners can't be dragged
+    locked: bool, // ignores the sliders, and its limits can't be dragged
     design: Task,
     failure: Option<design::Failure>, // of the newest design; `fir` is then the last feasible one
     fir: Option<design::Solution>,
@@ -52,7 +60,7 @@ struct Filter {
     curve: Option<Curve>,
     limit_design: Task,
     limit_spec: Option<(design::Spec, bool)>, // the newest limit's constraints and grid density
-    limit: Option<design::Solution>, // the infinite-tap limit, or None while it is infeasible
+    limit: Option<design::Solution>,          // the infinite-tap limit, or None while there is none
     limit_curve: Option<Curve>,
 }
 
@@ -69,11 +77,10 @@ impl Filter {
     }
 
     fn spec(&self) -> design::Spec {
-        let [wlo, whi] = self.band.map(|x| 10f64.powf(x) * PI);
         design::Spec {
-            wlo,
+            wc: 10f64.powf(self.fc) * PI,
             theta: self.theta.to_radians(),
-            whi,
+            j: 10f64.powf(self.j),
             hmax: 10f64.powf(self.hmax),
             delay: self.delay,
         }
@@ -88,10 +95,35 @@ impl Filter {
         }
     }
 
-    /// The keep-out region's top corners on the phase plot: (log10 f_lo, θ_min) and (log10 f_hi,
-    /// θ_min).
-    fn corners(&self) -> [[f64; 2]; 2] {
-        self.band.map(|x| [x, self.theta])
+    /// The point of the fillet a fraction `t` of the way from the cone's edge to the disc's: log10
+    /// of its gain at log10 f = x, and its phase in degrees.
+    fn fillet(&self, t: f64, x: f64) -> [f64; 2] {
+        let z = design::fillet(self.theta.to_radians(), t);
+        [z.norm().log10() + self.j + 2.0 * x, z.arg().to_degrees()]
+    }
+
+    /// log10 of the disc's radius (1 - sin θ) J f² at log10 f = x, where the fillet ends: the
+    /// bright edge of the band on the magnitude plot.
+    fn disc(&self, x: f64) -> f64 {
+        self.fillet(1.0, x)[0]
+    }
+
+    /// How far above f_c the disc's radius is 1, in decades.
+    fn reach(&self) -> f64 {
+        -self.disc(self.fc) / 2.0
+    }
+
+    /// Starts the infinite-tap limit for the filter's constraints, unless the newest one is for
+    /// them already and as fine: the taps do not come into it.  While dragging (!fine), a limit
+    /// starts only once the previous one has finished, so that it never holds up the designs.
+    fn launch_limit(&mut self, ctx: &egui::Context, fine: bool) {
+        let spec = self.spec();
+        let made = (self.limit_spec).is_some_and(|(made, was)| made == spec && was >= fine);
+        if !made && (fine || !self.limit_design.busy()) {
+            self.limit_spec = Some((spec, fine));
+            let taps = design::limit_taps(&spec, fine);
+            self.limit_design.start(ctx, spec, taps, true, fine);
+        }
     }
 
     fn label(&self) -> String {
@@ -99,10 +131,10 @@ impl Filter {
             return "last feasible design".into();
         }
         format!(
-            "flo = {}, θmin = {:.1}°, fhi = {}, Hmax = {}, N = {}, td = {}",
-            exp10(self.band[0]),
+            "fc = {}, θ = {:.1}°, J = {}, Hmax = {}, N = {}, td = {}",
+            exp10(self.fc),
             self.theta,
-            exp10(self.band[1]),
+            exp10(self.j),
             exp10(self.hmax),
             self.taps,
             self.delay
@@ -110,17 +142,19 @@ impl Filter {
     }
 }
 
-/// A draggable part of a filter's limits: on the phase plot, a top corner of the keep-out region
-/// (moves f_lo or f_hi, and θ_min), a side (f_lo or f_hi) or the top edge (θ_min); on the magnitude
-/// plot, the H_max line.
+/// A draggable part of a filter's limits: on the phase plot, the handle at the top left corner of
+/// the fillet's band (moves f_c and θ), the line down its left side (f_c) or its top edge (θ); on
+/// the magnitude plot, the H_max line or the bright edge of the fillet's band (J).
 #[derive(Clone, Copy)]
 enum Part {
-    Corner(usize),
-    Side(usize),
+    Corner,
+    Side,
     Top,
     Hmax,
+    Disc,
 }
 
+#[derive(Default)]
 struct App {
     filters: Vec<Filter>,
     taps: usize, // the sliders' values, which new filters take
@@ -131,15 +165,17 @@ struct App {
     reset_view: bool,                       // refit both plots to their curves
     // Widths of the gain and phase y axes; the narrower is inset to line the plots up
     y_axes: [f32; 2],
-    x_axis: f32, // height of the frequency axis under the phase plot
-    refit: bool, // easing the vertical ranges to their fit after a drag
+    x_axis: f32,  // height of the frequency axis under the phase plot
+    fitted: bool, // autoscale has had a curve to fit
     autoscale: bool,
     export: Option<(String, String)>, // (parameters, coefficients) in the export window
+    problem: Option<egui::TextureHandle>, // the typeset problem, as it was last shown
     ctx: egui::Context,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
+        cc.egui_ctx.options_mut(|o| o.max_passes = plots::PASSES);
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.set_visuals_of(
             egui::Theme::Dark,
@@ -153,35 +189,33 @@ impl App {
             },
         );
         let mut app = App {
-            filters: vec![],
             taps: 64,
             delay: 1.0,
             x: DEFAULT_X,
-            dragging: None,
-            transforms: [None; 2],
             reset_view: true,
-            y_axes: [0.0; 2],
-            x_axis: 0.0,
-            refit: false,
             autoscale: true,
-            export: None,
             ctx: cc.egui_ctx.clone(),
+            ..Default::default()
         };
-        app.add(DEFAULT_BAND[1], 30.0, 5f64.log10()); // the starting filter: H_max = 5
+        app.add(DEFAULT_FC, 30.0, f64::INFINITY); // the starting filter
         app
     }
 
-    /// Adds a filter whose keep-out region has its top right corner at (log10 f_hi, θ_min), and the
-    /// width of the newest filter's.  `hmax` is log10 H_max.
-    fn add(&mut self, fhi: f64, theta: f64, hmax: f64) {
-        let [flo0, fhi0] = self.filters.last().map_or(DEFAULT_BAND, |f| f.band);
-        self.push(Filter {
-            band: [(fhi - (fhi0 - flo0)).max(X_MIN), fhi],
+    /// Adds a filter whose handle is at (log10 f_c, θ), and whose disc reaches as far above f_c as
+    /// the newest filter's.  `hmax` is log10 H_max.
+    fn add(&mut self, fc: f64, theta: f64, hmax: f64) {
+        let reach = self.filters.last().map_or(DEFAULT_REACH, Filter::reach);
+        let mut f = Filter {
+            fc,
             theta,
             hmax,
+            ..Default::default()
+        };
+        f.j = (f.j - f.disc(fc + reach)).clamp(*J.start(), *J.end());
+        self.push(Filter {
             taps: self.taps,
             delay: self.delay,
-            ..Default::default()
+            ..f
         });
     }
 
@@ -189,12 +223,12 @@ impl App {
     fn duplicate(&mut self, i: usize) {
         let f = &mut self.filters[i];
         let copy = Filter {
-            band: f.band,
+            fc: f.fc,
             theta: f.theta,
+            j: f.j,
             hmax: f.hmax,
             taps: f.taps,
             delay: f.delay,
-            locked: f.locked,
             ..Default::default()
         };
         f.locked = true;
@@ -213,18 +247,11 @@ impl App {
         self.dragging = None;
     }
 
-    /// Starts filter `i`'s design, cancelling any still running, and its infinite-tap limit unless
-    /// that was last designed from the same constraints.  While dragging (!fine), a limit starts
-    /// only once the previous one has finished, so that it never holds up the designs.
+    /// Starts filter `i`'s design, cancelling any still running, and its infinite-tap limit.
     fn launch(&mut self, i: usize, fine: bool) {
         let f = &mut self.filters[i];
-        let (spec, taps) = (f.spec(), f.taps);
-        f.design.start(&self.ctx, spec, taps, false, fine);
-        if f.limit_spec != Some((spec, fine)) && (fine || !f.limit_design.busy()) {
-            f.limit_spec = Some((spec, fine));
-            let taps = design::limit_taps(&spec, fine);
-            f.limit_design.start(&self.ctx, spec, taps, true, fine);
-        }
+        f.design.start(&self.ctx, f.spec(), f.taps, false, fine);
+        f.launch_limit(&self.ctx, fine);
     }
 
     /// Takes in finished designs, and finds which filters show a stale one.
@@ -236,8 +263,10 @@ impl App {
                 None => {}
             }
             // No last-feasible fallback for the limit: a stale limit would look like the answer.
+            // If the filter has moved on while it was made, the next one starts.
             if let Some(r) = f.limit_design.poll(&self.ctx) {
                 (f.limit, f.limit_curve) = (r.ok(), None);
+                f.launch_limit(&self.ctx, false);
             }
             // A coarse design for these constraints is not stale while a fine one is made.
             let made = f.design.made.map(|(spec, taps, ..)| (spec, taps));
@@ -323,49 +352,29 @@ fn curve(x: (f64, f64), s: &design::Solution) -> Curve {
 /// share a chroma; the green ones are lighter and the magenta ones darker, which keeps them apart
 /// for red-green color-blind viewers too.
 fn new_color(filters: &[Filter]) -> Color32 {
-    let used: Vec<[f64; 3]> = filters.iter().map(|f| oklab(f.color)).collect();
+    use vello_cpu::color::{Oklab, Oklch, OpaqueColor, Srgb};
+    // OKLab coordinates, in which distance is perceived difference.
+    let lab = |color: Color32| {
+        let [r, g, b, _] = color.to_normalized_gamma_f32();
+        OpaqueColor::<Srgb>::new([r, g, b]).convert::<Oklab>()
+    };
+    let used: Vec<_> = filters.iter().map(|f| lab(f.color)).collect();
     (0..360)
         .rev() // max_by keeps the last of equals, and the first hue should win
         .map(|k| {
-            let hue = f64::to_radians(253.0 + k as f64);
-            let lightness = 0.75 + 0.08 * (hue - f64::to_radians(150.0)).cos();
-            let color = from_oklab([lightness, 0.18 * hue.cos(), 0.18 * hue.sin()]);
-            let [l, a, b] = oklab(color);
-            let distance = |u: &[f64; 3]| (l - u[0]).hypot(a - u[1]).hypot(b - u[2]);
-            let nearest = used.iter().map(distance).fold(f64::INFINITY, f64::min);
+            let hue = 253.0 + k as f32;
+            let lightness = 0.75 + 0.08 * (hue - 150.0).to_radians().cos();
+            // Clamped to what the screen can show.
+            let rgb = OpaqueColor::<Oklch>::new([lightness, 0.18, hue]).convert::<Srgb>();
+            let rgb = rgb.to_rgba8();
+            let color = Color32::from_rgb(rgb.r, rgb.g, rgb.b);
+            let distance = |u: &OpaqueColor<Oklab>| lab(color).difference(*u);
+            let nearest = used.iter().map(distance).fold(f32::INFINITY, f32::min);
             (nearest, color)
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
         .unwrap()
         .1
-}
-
-/// A color's OKLab coordinates (lightness, green to red, blue to yellow), in which distance is
-/// perceived difference.
-fn oklab(color: Color32) -> [f64; 3] {
-    let [r, g, b, _] = egui::Rgba::from(color).to_array().map(f64::from);
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
-    [
-        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
-    ]
-}
-
-/// The color at OKLab coordinates, clamped to what the screen can show.
-fn from_oklab([l, a, b]: [f64; 3]) -> Color32 {
-    let [l, m, s] = [
-        l + 0.3963377774 * a + 0.2158037573 * b,
-        l - 0.1055613458 * a - 0.0638541728 * b,
-        l - 0.0894841775 * a - 1.2914855480 * b,
-    ]
-    .map(|v| v.powi(3));
-    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-    egui::Rgba::from_rgb(r as f32, g as f32, b as f32).into()
 }
 
 /// The line at zero on a stem plot and on the phase plot, brighter than the grid.
@@ -382,11 +391,11 @@ fn fit_x(filters: &[Filter]) -> (f64, f64) {
         .iter()
         .map(|f| {
             let Some(s) = &f.fir else {
-                return f.band[0] - 1.0;
+                return f.fc - 1.0;
             };
             let tol = 0.1 + (s.response(0.0) - 1.0).norm();
             let flat = |x: f64| (s.response(10f64.powf(x) * PI) - 1.0).norm() <= tol;
-            let mut x = f.band[0];
+            let mut x = f.fc;
             while x > X_MIN && !flat(x) {
                 x -= 0.02;
             }

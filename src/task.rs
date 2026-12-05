@@ -84,9 +84,9 @@ mod tests {
 
     fn spec(theta: f64) -> design::Spec {
         design::Spec {
-            wlo: 0.03,
+            wc: 0.03,
             theta: theta.to_radians(),
-            whi: 0.15,
+            j: 1e3,
             hmax: f64::INFINITY,
             delay: 0.0,
         }

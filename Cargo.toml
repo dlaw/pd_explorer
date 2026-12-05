@@ -11,6 +11,8 @@ eframe = { version = "0.37", default-features = false, features = ["accesskit", 
 egui_plot = "0.38.0"
 libm = "0.2.16"
 num-complex = "0.4.6"
+# Which egui has already.  It fills the outlines of the typeset problem, src/problem.svg.
+vello_cpu = { version = "0.2", default-features = false, features = ["std", "u8_pipeline"] }
 realfft = "3.5.1"
 
 # For the desktop build: winit's default features, which eframe turns on only with its own.  They
