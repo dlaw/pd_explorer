@@ -178,29 +178,22 @@ enum Action {
 impl App {
     /// Each filter's parameters and stem plot.
     fn rows(&mut self, ui: &mut egui::Ui) {
-        let (mut duplicate, mut delete) = (None, None);
+        let mut asked = None; // a filter, and what its row asks for: one pointer asks once a frame
         for i in 0..self.filters.len() {
             let f = &mut self.filters[i];
-            let (redesign, deleted) = ui.horizontal_wrapped(|ui| f.edit(ui)).inner;
-            match f.stem_plot(ui, i) {
-                Some(Action::Export(title, text)) => self.export = Some((title, text)),
-                Some(Action::Duplicate) => duplicate = Some(i),
-                Some(Action::Delete) => delete = Some(i),
-                None => {}
-            }
+            let (redesign, delete) = ui.horizontal_wrapped(|ui| f.edit(ui)).inner;
+            let action = f.stem_plot(ui, i).or(delete.then_some(Action::Delete));
+            asked = action.map(|a| (i, a)).or(asked);
             if let Some(fine) = redesign {
                 self.launch(i, fine);
             }
-            if deleted {
-                delete = Some(i);
-            }
             ui.separator();
         }
-        if let Some(i) = duplicate {
-            self.duplicate(i);
-        }
-        if let Some(i) = delete {
-            self.remove(i);
+        match asked {
+            Some((_, Action::Export(title, text))) => self.export = Some((title, text)),
+            Some((i, Action::Duplicate)) => self.duplicate(i),
+            Some((i, Action::Delete)) => self.remove(i),
+            None => {}
         }
     }
 
@@ -220,9 +213,9 @@ impl App {
         ui.image((texture.id(), texture.size_vec2() / scale));
     }
 
-    /// The filters, in a list that scrolls, over the problem that they solve.  Returns the list's
-    /// area.
-    pub(super) fn filters_panel(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+    /// The filters, in a list that scrolls, over the problem that they solve, with the spinner
+    /// over the list and the window of exported coefficients.
+    pub(super) fn filters_panel(&mut self, ui: &mut egui::Ui) {
         // Wide enough for a row of parameters on one line.  A window narrower than the usual 1280
         // gives it the same share of its width, so that the plots are in view too.
         let width = 672.0 * (ui.available_width() / 1280.0).min(1.0);
@@ -235,12 +228,14 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| self.rows(ui));
             list
         };
-        panel.show(ui, contents).inner
+        let list = panel.show(ui, contents).inner;
+        self.spinner(list);
+        self.export_window();
     }
 
     /// Filters whose design or limit has been pending a while, counted in an overlay at the bottom
     /// right of the list of filters, `area`, so that it never moves anything else.
-    pub(super) fn spinner(&self, area: egui::Rect) {
+    fn spinner(&self, area: egui::Rect) {
         let ctx = &self.ctx;
         let now = ctx.input(|i| i.time);
         let mut busy = 0;
@@ -272,7 +267,7 @@ impl App {
         }
     }
 
-    pub(super) fn export_window(&mut self) {
+    fn export_window(&mut self) {
         let ctx = &self.ctx.clone();
         if let Some((title, text)) = &self.export {
             let mut open = true;

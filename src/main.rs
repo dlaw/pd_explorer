@@ -7,9 +7,9 @@
 //! magnitude plot from the disc's radius, where the band is brightest, up to the gain at which the
 //! cone's edge takes over, and the phase plot from θ, where it is brightest, down to 0°, from the
 //! handle at (f_c, θ) to Nyquist.  Optionally |H| <= H_max, a hatched line on the magnitude plot.
-//! The gain floor, stability and the plotted phase are of the filter followed by its delay.  Each
-//! filter is drawn with its infinite-tap limit, dotted.  The taps and delay sliders set every
-//! unlocked filter.  The problem itself is shown under the filters, typeset.
+//! H is the response of the filter followed by its delay, and is what the plots show.  Each filter
+//! is drawn with its infinite-tap limit, dotted.  The taps and delay sliders set every unlocked
+//! filter.  The problem itself is shown under the filters, typeset.
 
 mod design;
 mod panel;
@@ -88,11 +88,8 @@ impl Filter {
 
     /// The filter's color, faded while its curves and stems are a stale (last feasible) design.
     fn ink(&self) -> Color32 {
-        if self.stale {
-            self.color.gamma_multiply(0.35)
-        } else {
-            self.color
-        }
+        self.color
+            .gamma_multiply(if self.stale { 0.35 } else { 1.0 })
     }
 
     /// The point of the fillet a fraction `t` of the way from the cone's edge to the disc's: log10
@@ -197,26 +194,24 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             ..Default::default()
         };
-        app.add(DEFAULT_FC, 30.0, f64::INFINITY); // the starting filter
+        app.add(DEFAULT_FC, 30.0); // the starting filter
         app
     }
 
     /// Adds a filter whose handle is at (log10 f_c, θ), and whose disc reaches as far above f_c as
-    /// the newest filter's.  `hmax` is log10 H_max.
-    fn add(&mut self, fc: f64, theta: f64, hmax: f64) {
+    /// the newest filter's.  It has no H_max: a ceiling is each filter's to ask for.
+    fn add(&mut self, fc: f64, theta: f64) {
         let reach = self.filters.last().map_or(DEFAULT_REACH, Filter::reach);
         let mut f = Filter {
             fc,
             theta,
-            hmax,
+            hmax: f64::INFINITY,
+            taps: self.taps,
+            delay: self.delay,
             ..Default::default()
         };
         f.j = (f.j - f.disc(fc + reach)).clamp(*J.start(), *J.end());
-        self.push(Filter {
-            taps: self.taps,
-            delay: self.delay,
-            ..f
-        });
+        self.push(f);
     }
 
     /// Adds a copy of filter `i`, and locks the original: the copy is the one to change.
@@ -527,9 +522,7 @@ impl eframe::App for App {
         }
         let zoom_y = if vertical { zoom } else { 1.0 };
         self.controls(ui);
-        let stems = self.filters_panel(ui);
-        self.spinner(stems);
-        self.export_window();
+        self.filters_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| self.plots(ui, pointer, zoom_y));
     }
 }

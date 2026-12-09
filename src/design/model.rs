@@ -1,12 +1,12 @@
 //! A design's variables and how its response depends on them: the points where the
 //! constraints are checked and cut, the check grids, and the search between grid points for
-//! a violation's peak (MATH.md 2.1, 2.5 to 2.7).
+//! a violation's peak (MATH.md 2, 4.2 and 4.3).
 
 use super::*;
 
 /// A grid on [lo, hi]: the ends and the FFT bins pi i / k between them, so that one FFT evaluates
 /// the whole grid.  A band with fewer than `min` bins gets `min` even steps instead.
-pub(super) fn grid(k: usize, lo: f64, hi: f64, min: usize) -> Vec<f64> {
+fn grid(k: usize, lo: f64, hi: f64, min: usize) -> Vec<f64> {
     let kf = k as f64;
     let (a, b) = (
         (lo * kf / PI).ceil() as usize,
@@ -23,7 +23,7 @@ pub(super) fn grid(k: usize, lo: f64, hi: f64, min: usize) -> Vec<f64> {
 }
 
 /// The bin of an FFT over 2 k points that is exactly the frequency w, if one is.
-pub(super) fn bin(k: usize, w: f64) -> Option<usize> {
+fn bin(k: usize, w: f64) -> Option<usize> {
     let i = (w * k as f64 / PI).round();
     (i * PI / k as f64 == w).then_some(i as usize)
 }
@@ -31,18 +31,21 @@ pub(super) fn bin(k: usize, w: f64) -> Option<usize> {
 /// A constraint point: a frequency on the design's axis, with what the response there is made of.
 pub(super) struct Point {
     pub(super) w: f64,
-    // What the plain response of the variables is multiplied by to give the delayed response:
-    // the delay and, on a warped axis, the basis's envelope, over sqrt(r).
+    // What the sum of the coefficients' e^{-jwn} and the tails' sums is multiplied by to give the
+    // response: the delay's e^{-jw delay} and, on a warped axis, the basis's envelope, over
+    // sqrt(r).
     turn: Complex64,
     sums: Vec<Complex64>, // the tails' full sums
 }
 
-/// A design's variables, and how its delayed response depends on them.  A plain design's are its
+/// A design's variables, and how its response depends on them.  A plain design's are its
 /// taps.  A design with tails is made on the warped axis that centres wc and the door, where the
 /// response leaves the edge of the stable region, on pi/2 (in tan(w / 2), geometrically), though
 /// it never squeezes the low frequencies.  Its variables are the first `taps` coefficients of the
 /// warped basis and the tails' amplitudes, whitened, all times sqrt(r): that keeps the numbers of
-/// order 1 however low the band.
+/// order 1 however low the band.  A plain design of many taps that is made while dragging has
+/// fewer variables than taps: its first taps, and the amplitudes of the tapered waves that make
+/// up the rest (see `tapered`).
 pub(super) struct Model {
     pub(super) spec: Spec,
     taps: usize,
@@ -59,7 +62,8 @@ pub(super) struct Model {
     // Each tail's terms for n < taps.  From n = taps on, a tail's response is its full sum (a
     // polylog) minus these.
     heads: Vec<Vec<f64>>,
-    scale: [f64; 2], // how much denser than the base each floor's check grid is
+    basis: Vec<Vec<f64>>, // the tapered waves, if the taps from TAPERED.0 on are made of them
+    scale: [f64; 2],      // how much denser than the base each floor's check grid is
     grids: Option<[Vec<Point>; 3]>, // the check grids for that scale
 }
 
@@ -88,11 +92,7 @@ impl Model {
         } else {
             1.0
         };
-        let (wc, wx) = if r == 1.0 {
-            (spec.wc, cross)
-        } else {
-            (warp(r, spec.wc), warp(r, cross))
-        };
+        let (wc, wx) = (warp(r, spec.wc), warp(r, cross));
         let mut tails = if limit {
             tail_model(&spec, wc, wx, door.is_some(), taps)
         } else {
@@ -122,18 +122,25 @@ impl Model {
             tails,
             chol,
             heads,
+            basis: vec![],
             scale: [1.0; 2],
             grids: None,
         }
     }
 
+    /// The same with its taps from TAPERED.0 on made of tapered waves, if it is a plain design of
+    /// MANY.0 taps or more that span MANY.1 cycles of the wave at wc.
+    pub(super) fn tapered(mut self) -> Self {
+        let cycles = self.spec.wc * self.taps as f64 / (2.0 * PI);
+        if !self.limit && self.taps >= MANY.0 && cycles >= MANY.1 {
+            self.basis = tapered(&self.spec, self.taps);
+        }
+        self
+    }
+
     /// The true frequency at the axis's frequency w.
     pub(super) fn omega(&self, w: f64) -> f64 {
-        if self.r == 1.0 {
-            w
-        } else {
-            warp(1.0 / self.r, w)
-        }
+        warp(1.0 / self.r, w)
     }
 
     /// The reciprocal of the plants' largest gain at the axis's frequency w.
@@ -161,9 +168,16 @@ impl Model {
 
     /// The solution with the tails' amplitudes in place of the whitened ones (L' c = u), and the
     /// coefficients less each amplitude times its tail's head, so that the response can use the
-    /// tails' full sums.
+    /// tails' full sums.  Of tapered waves, the taps that they make up.
     pub(super) fn ready(&self, x: &[f64]) -> Vec<f64> {
         let (mut y, taps) = (x.to_vec(), self.taps);
+        if !self.basis.is_empty() {
+            let amplitudes = y.split_off(TAPERED.0);
+            y.resize(taps, 0.0);
+            for (c, wave) in amplitudes.iter().zip(&self.basis) {
+                (y[TAPERED.0..].iter_mut().zip(wave)).for_each(|(y, v)| *y += c * v);
+            }
+        }
         for i in (0..self.chol.len()).rev() {
             let after: f64 = (i + 1..self.chol.len())
                 .map(|j| self.chol[j][i] * y[taps + j])
@@ -177,19 +191,18 @@ impl Model {
         y
     }
 
-    /// The delayed response at a point of a solution made ready, given the plain response of its
-    /// coefficients there if an FFT has it.
-    pub(super) fn at(&self, y: &[f64], point: &Point, plain: Option<Complex64>) -> Complex64 {
+    /// The response at a point of a solution made ready, given the sum of its coefficients'
+    /// e^{-jwn} there if an FFT has it.
+    pub(super) fn at(&self, y: &[f64], point: &Point, sum: Option<Complex64>) -> Complex64 {
         let (taps, amplitudes) = y.split_at(self.taps);
         let tails: Complex64 = (point.sums.iter().zip(amplitudes))
             .map(|(r, c)| r * c)
             .sum();
-        point.turn * (plain.unwrap_or_else(|| horner(taps, Complex64::cis(-point.w))) + tails)
+        point.turn * (sum.unwrap_or_else(|| horner(taps, Complex64::cis(-point.w))) + tails)
     }
 
-    /// The delayed H's coefficient on each variable at a point: e^{-jwn} per coefficient, then
-    /// each tail's full sum minus its head, whitened (t' = L^-1 t, since c' t = u' L^-1 t), all
-    /// times `turn`.
+    /// H's coefficient on each variable at a point: e^{-jwn} per coefficient, then each tail's full
+    /// sum minus its head, whitened (t' = L^-1 t, since c' t = u' L^-1 t), all times `turn`.
     fn row(&self, point: &Point) -> Vec<Complex64> {
         let fir: Vec<Complex64> = (0..self.taps)
             .map(|n| Complex64::cis(-point.w * n as f64))
@@ -294,7 +307,12 @@ impl Model {
         if self.limit {
             return self.bands(2.0, 4, false, &[(lo, hi)]);
         }
-        let steps = (((hi - lo) * self.reach() / PI).ceil() as usize).max(4);
+        // No more cuts bind than there are variables.
+        let reach = match self.basis.len() {
+            0 => self.reach(),
+            waves => (TAPERED.0 + waves) as f64 + self.spec.delay,
+        };
+        let steps = (((hi - lo) * reach / PI).ceil() as usize).max(4);
         (0..=steps)
             .map(|i| lo + (hi - lo) * i as f64 / steps as f64)
             .collect()
@@ -358,9 +376,9 @@ impl Model {
         [gain, stable, ceiling].map(|ws| ws.into_iter().map(|w| self.point(w)).collect())
     }
 
-    /// Each constraint's check points, and the delayed response of a solution made ready at
-    /// them.  The grids of the gain floor and of stability are made denser first where |H| has
-    /// grown enough to need it: each by the square root of the largest |H| on it.
+    /// Each constraint's check points, and the response of a solution made ready at them.  The
+    /// grids of the gain floor and of stability are made denser first where |H| has grown enough to
+    /// need it: each by the square root of the largest |H| on it.
     pub(super) fn checks(&mut self, y: &[f64]) -> [Vec<(f64, Complex64)>; 3] {
         loop {
             if self.grids.is_none() {
@@ -374,8 +392,8 @@ impl Model {
             let points: usize = grids.iter().map(Vec::len).sum();
             let table = (points * self.taps > 8 * k).then(|| fft(&y[..self.taps], 2 * k));
             let at = |p: &Point| {
-                let plain = table.as_ref().and_then(|t| Some(t[bin(k, p.w)?]));
-                (p.w, self.at(y, p, plain))
+                let sum = table.as_ref().and_then(|t| Some(t[bin(k, p.w)?]));
+                (p.w, self.at(y, p, sum))
             };
             let checks = grids
                 .each_ref()
@@ -391,10 +409,10 @@ impl Model {
         }
     }
 
-    /// The half-planes Re(d H) >= rhs that hold the delayed response to the stable region at a
-    /// point, where it is now `h`.  They are chosen by an anchor, given as its response at the
-    /// point and the frequency where it goes over; without one, `h` stands for its response, and
-    /// it does not go over.
+    /// The half-planes Re(d H) >= rhs that hold the response to the stable region at a point, where
+    /// it is now `h`.  They are chosen by an anchor, given as its response at the point and the
+    /// frequency where it goes over; without one, `h` stands for its response, and it does not go
+    /// over.
     ///
     /// Past where the anchor goes over, the response is held within the disc |H| <= (1 - k) c: by
     /// the half-plane that touches the disc in the direction of `h`.  Up to there it is held to
@@ -447,13 +465,20 @@ impl Model {
 
     /// The cut that a half-plane Re(d H) >= rhs makes at a point.
     pub(super) fn cut(&self, point: &Point, (part, d, rhs): (Part, Complex64, f64)) -> Cut {
+        let mut row: Vec<f64> = self.row(point).iter().map(|z| (d * z).re).collect();
+        // A tapered wave's coefficient is that of the taps it is made of.
+        if !self.basis.is_empty() {
+            let rest = row.split_off(TAPERED.0);
+            row.extend(self.basis.iter().map(|wave| dot(wave, &rest)));
+        }
+        // A plain design's coefficient on tap k is e^{-jw (k + delay)}.
+        let wave = [d.norm(), point.w, self.spec.delay * point.w - d.arg()];
         Cut {
-            row: self.row(point).iter().map(|z| (d * z).re).collect(),
+            row,
             rhs,
             part,
             w: point.w,
-            // A plain design's coefficient on tap k is e^{-j (k w + delay w)}.
-            wave: (!self.limit).then(|| [d.norm(), point.w, self.spec.delay * point.w - d.arg()]),
+            wave: (!self.limit && self.basis.is_empty()).then_some(wave),
         }
     }
 
@@ -537,22 +562,80 @@ impl Model {
 
     /// The solution from its variables: the scaling in `turn` undone.
     pub(super) fn solution(&self, x: &[f64]) -> Solution {
-        let scaled = |v: &[f64]| -> Vec<f64> { v.iter().map(|v| v / self.r.sqrt()).collect() };
-        let y = scaled(&self.ready(x));
-        let amplitudes = y[self.taps..].iter().copied();
+        let y: Vec<f64> = (self.ready(x).iter().map(|v| v / self.r.sqrt())).collect();
+        let (h, amplitudes) = y.split_at(self.taps);
         Solution {
-            h: scaled(&x[..self.taps]),
+            h: h.to_vec(),
             delay: self.spec.delay,
             warp: self.r,
-            fir: y[..self.taps].to_vec(),
-            tails: self.tails.iter().cloned().zip(amplitudes).collect(),
+            tails: (self.tails.iter().cloned().zip(amplitudes.iter().copied())).collect(),
         }
     }
 }
 
+/// A plain design of many taps that is made while dragging has those from the first of these on
+/// made of tapered waves: the knots where the waves peak are each further on than the last by
+/// the second (see `tapered`).
+const TAPERED: (usize, f64) = (48, 0.2);
+/// That is done for this many taps or more, if they span this many cycles of the wave at wc.
+/// With fewer of either, the waves cost more energy and save less time.
+const MANY: (usize, f64) = (192, 2.0);
+/// A knot has waves at wc if the phase of one turns by this much between the knots either side.
+const TURN: f64 = 0.7;
+
+/// An orthonormal basis of tapered waves for the taps from TAPERED.0 on (MATH.md 4.6).  Far out,
+/// a design's taps are a slowly changing level and a wave at wc whose amplitude and phase
+/// change slowly too.  So there are knots, each further on than the last by the same ratio, and
+/// at each knot a taper that is 1 there and falls evenly to 0 at the knots either side: by
+/// itself, and where it is wide enough to tell them apart, times cos and sin of wc (n + delay).
+fn tapered(spec: &Spec, taps: usize) -> Vec<Vec<f64>> {
+    let (head, ratio) = TAPERED;
+    let (mut knots, end) = (vec![head as f64], (taps - 1) as f64);
+    loop {
+        let next = (knots[knots.len() - 1] * (1.0 + ratio)).round();
+        if next >= end {
+            break;
+        }
+        knots.push(next);
+    }
+    knots.push(end);
+    // Rising from the knot before to the knot, or falling from it to the knot after: 1 at the
+    // knot, and with no knot on that side, 1 throughout.
+    let ramp = |other: Option<&f64>, knot: f64, n: f64| other.map_or(1.0, |o| (n - o) / (knot - o));
+    let taper = |i: usize, n: f64| {
+        let rise = ramp(knots.get(i.wrapping_sub(1)), knots[i], n);
+        rise.min(ramp(knots.get(i + 1), knots[i], n))
+            .clamp(0.0, 1.0)
+    };
+    let mut basis: Vec<Vec<f64>> = vec![];
+    for i in 0..knots.len() {
+        let width = knots[(i + 1).min(knots.len() - 1)] - knots[i.saturating_sub(1)];
+        for wave in 0..if spec.wc * width >= TURN { 3 } else { 1 } {
+            let mut v: Vec<f64> = (head..taps)
+                .map(|n| {
+                    let phase = spec.wc * (n as f64 + spec.delay);
+                    taper(i, n as f64) * [1.0, phase.cos(), phase.sin()][wave]
+                })
+                .collect();
+            // What is left of it at right angles to those before (Gram-Schmidt, twice over, since
+            // the first pass leaves a little of each behind), if that is more than rounding.
+            let size = dot(&v, &v);
+            for u in basis.iter().chain(&basis) {
+                let along = dot(u, &v);
+                (v.iter_mut().zip(u)).for_each(|(v, u)| *v -= along * u);
+            }
+            let left = dot(&v, &v);
+            if left > 1e-10 * size {
+                basis.push(v.iter().map(|v| v / left.sqrt()).collect());
+            }
+        }
+    }
+    basis
+}
+
 /// How far beyond wc the door is where the disc holds the response 1 there (see `Model::new`),
 /// and the least that counts, as parts of wc.
-pub(super) const RIDE: (f64, f64, f64) = (12.0, 3.8, 1e-3);
+const RIDE: (f64, f64, f64) = (12.0, 3.8, 1e-3);
 /// A response goes over to the disc no sooner than where the disc's radius is 1, if at wc it is
 /// this or more (see `Model::over`).
 const OVER: f64 = 0.9;
@@ -561,7 +644,7 @@ const OVER: f64 = 0.9;
 /// too low, by a part of how far the violation falls to the lower neighbour.  A peak that it puts
 /// within this part of that fall of the limit is looked at all the same: where the parabola is
 /// all that is tried, and where the peak is searched for.
-pub(super) const DOUBT: [f64; 2] = [0.25, 1.0];
+const DOUBT: [f64; 2] = [0.25, 1.0];
 
 /// Refines a local maximum of the violation `f` at grid point x1, between its neighbours x0 and x2
 /// (`interior` if it has both), to a frequency where `f` exceeds `limit`, if there is one: by
@@ -685,7 +768,7 @@ fn vertex([x0, x1, x2]: [f64; 3], [y0, y1, y2]: [f64; 3]) -> Option<f64> {
 pub(super) fn least(
     (step, tol, most): (f64, f64, usize),
     (lo, hi): (f64, f64),
-    f: impl Fn(f64) -> f64,
+    mut f: impl FnMut(f64) -> f64,
 ) -> f64 {
     let mut tried: Vec<(f64, f64)> = [0.0, step.min(hi)].map(|x| (x, f(x))).to_vec();
     loop {
@@ -725,7 +808,7 @@ pub(super) fn horner(c: &[f64], z: Complex64) -> Complex64 {
 }
 
 /// The DFT sum_n x[n] e^{-2 pi j i n / m}, i <= m / 2, of `x` zero-padded to m.
-pub(super) fn fft(x: &[f64], m: usize) -> Vec<Complex64> {
+fn fft(x: &[f64], m: usize) -> Vec<Complex64> {
     let plan = realfft::RealFftPlanner::new().plan_fft_forward(m);
     let mut input = x.to_vec();
     input.resize(m, 0.0);

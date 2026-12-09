@@ -27,7 +27,7 @@ pub fn run(job: &[f64]) -> Vec<f64> {
             let tails = s.tails.iter();
             let tails = tails.flat_map(|(t, c)| [t.w0, t.phi, t.q, t.li.s, *c]);
             let head = [s.delay, s.warp, s.h.len() as f64];
-            (head.into_iter().chain(s.h).chain(s.fir).chain(tails)).collect()
+            (head.into_iter().chain(s.h).chain(tails)).collect()
         }
         Err(Failure::Infeasible) => vec![0.0],
         Err(_) => vec![1.0],
@@ -37,8 +37,7 @@ pub fn run(job: &[f64]) -> Vec<f64> {
 pub fn outcome(wire: &[f64]) -> Result<Solution, Failure> {
     match *wire {
         [delay, warp, taps, ref rest @ ..] => {
-            let (h, rest) = rest.split_at(taps as usize);
-            let (fir, tails) = rest.split_at(taps as usize);
+            let (h, tails) = rest.split_at(taps as usize);
             let tail = |&[w0, phi, q, s, amplitude]: &[f64; 5]| {
                 let li = Polylog::new(s);
                 (Tail { w0, phi, q, li }, amplitude)
@@ -48,7 +47,6 @@ pub fn outcome(wire: &[f64]) -> Result<Solution, Failure> {
                 delay,
                 warp,
                 tails: tails.as_chunks().0.iter().map(tail).collect(),
-                fir: fir.to_vec(),
             })
         }
         [0.0] => Err(Failure::Infeasible),

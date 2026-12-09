@@ -62,15 +62,11 @@ impl App {
         parts.iter().find(free).copied()
     }
 
-    /// Each filter whose curve on plot `k`, drawn with `t`, passes within reach of `p`, with its
-    /// distance.
-    fn curves_at(&self, k: usize, t: &PlotTransform, p: egui::Pos2) -> Vec<(usize, f32)> {
-        (self.filters.iter().enumerate())
-            .filter_map(|(i, f)| {
-                let d = curve_distance(&f.curve.as_ref()?.points[k], t, p);
-                (d < 6.0).then_some((i, d))
-            })
-            .collect()
+    /// The filters whose curve on plot `k`, drawn with `t`, passes within reach of `p`.
+    fn curves_at(&self, k: usize, t: &PlotTransform, p: egui::Pos2) -> impl Iterator<Item = usize> {
+        (self.filters.iter().enumerate()).filter_map(move |(i, f)| {
+            (curve_distance(&f.curve.as_ref()?.points[k], t, p) < 6.0).then_some(i)
+        })
     }
 
     /// The filter whose H_max a double-click at `p` on the gain plot, drawn with `t`, sets: never
@@ -373,27 +369,22 @@ impl App {
             (p.primary_released(), p.delta() != Vec2::ZERO)
         });
         let at = |k: usize| pointer.map(|p| plots[k].transform.value_from_position(p));
-        let target = self.dragging.and_then(|(i, part)| {
-            let k = if let Part::Hmax | Part::Disc = part {
-                0
-            } else {
-                1
-            };
-            Some((i, part, at(k)?))
-        });
-        if let (Some((i, part, p)), true) = (target, moved) {
+        if let (Some((i, part)), true) = (self.dragging, moved)
+            // The gain plot is 0 and the phase plot 1.
+            && let Some(p) = at(!matches!(part, Part::Hmax | Part::Disc) as usize)
+        {
             let f = &mut self.filters[i];
+            let (fc, theta) = (
+                p.x.clamp(X_MIN, 0.0),
+                p.y.clamp(*THETA.start(), *THETA.end()),
+            );
             match part {
                 Part::Hmax => f.hmax = p.y.clamp(*HMAX.start(), *HMAX.end()),
                 // The band's bright edge through the pointer: J alone changes.
                 Part::Disc => f.j = (f.j + p.y - f.disc(p.x)).clamp(*J.start(), *J.end()),
-                _ => {}
-            }
-            if let Part::Corner | Part::Side = part {
-                f.fc = p.x.clamp(X_MIN, 0.0);
-            }
-            if let Part::Corner | Part::Top = part {
-                f.theta = p.y.clamp(*THETA.start(), *THETA.end());
+                Part::Corner => (f.fc, f.theta) = (fc, theta),
+                Part::Side => f.fc = fc,
+                Part::Top => f.theta = theta,
             }
             self.launch(i, false);
         }
@@ -404,7 +395,7 @@ impl App {
         if let (true, None, Some(p)) = (plots[1].response.double_clicked(), hit, at(1))
             && THETA.contains(&p.y)
         {
-            self.add(p.x.min(0.0), p.y, f64::INFINITY); // a limit is opt-in, per filter
+            self.add(p.x.min(0.0), p.y);
         }
         // Right-click deletes the filter whose curve or corner it is on, or removes the H_max
         // limit whose line it is on; with more than one of those in reach it does nothing.
@@ -420,7 +411,7 @@ impl App {
                     Part::Corner => Some((i, true)),
                     _ => None,
                 })
-                .chain(self.curves_at(k, t, p).into_iter().map(|(i, _)| (i, true)))
+                .chain(self.curves_at(k, t, p).map(|i| (i, true)))
                 .collect();
             targets.sort();
             targets.dedup();
@@ -489,15 +480,9 @@ fn decimate(points: &[[f64; 2]], t: &PlotTransform) -> Vec<[f64; 2]> {
 }
 
 /// A faint fill with diagonal hatching over the plot-space rectangle [x0, x1] x [y0, y1], the
-/// hatching in step with `anchor` so that it pans with the plot.  `t` is last frame's transform,
-/// which sets the spacing on screen.
-fn hatched(
-    pui: &mut PlotUi,
-    t: &PlotTransform,
-    color: Color32,
-    [x0, x1, y0, y1]: [f64; 4],
-    anchor: [f64; 2],
-) {
+/// hatching in step with the point (0, y0) so that it pans with the plot.  `t` is last frame's
+/// transform, which sets the spacing on screen.
+fn hatched(pui: &mut PlotUi, t: &PlotTransform, color: Color32, [x0, x1, y0, y1]: [f64; 4]) {
     let rect = vec![[x0, y0], [x0, y1], [x1, y1], [x1, y0]];
     pui.polygon(
         Polygon::new("", rect)
@@ -507,7 +492,7 @@ fn hatched(
     );
     let px = |x: f64, y: f64| t.position_from_point(&PlotPoint::new(x, y));
     // Screen top left and bottom right; lines x + y = c on screen rise at 45°.
-    let (a, b, anchor) = (px(x0, y1), px(x1, y0), px(anchor[0], anchor[1]));
+    let (a, b, anchor) = (px(x0, y1), px(x1, y0), px(0.0, y0));
     let step = HATCH * std::f32::consts::SQRT_2;
     let c0 = anchor.x + anchor.y;
     let mut c = c0 + ((a.x + a.y - c0) / step).ceil() * step;
@@ -551,7 +536,7 @@ fn draw_limits(pui: &mut PlotUi, t: &PlotTransform, f: &Filter, k: usize) {
         if (bottom..=top).contains(&f.hmax) {
             let y = t.position_from_point(&PlotPoint::new(left, f.hmax)).y - CEILING_BAND;
             let band = t.value_from_position(egui::pos2(0.0, y)).y.min(top);
-            hatched(pui, t, f.color, [left, right, f.hmax, band], [0.0, f.hmax]);
+            hatched(pui, t, f.color, [left, right, f.hmax, band]);
             edge(pui, vec![[left, f.hmax], [right, f.hmax]]);
         }
         let at = |s: f64, x: f64| [x, f.fillet(s, x)[0]];
@@ -574,12 +559,15 @@ fn draw_limits(pui: &mut PlotUi, t: &PlotTransform, f: &Filter, k: usize) {
 /// 1, 1.5, … → 1, 1.1, …  Each mark's step_size (which sets its fade and label visibility) is the
 /// smallest gap within its coarsest level, so a level's labels appear together.
 fn log_grid(input: GridInput) -> Vec<GridMark> {
-    let fine = [1.0, 0.5, 0.1, 0.05, 0.01, 0.005, 0.001].map(|u: f64| {
-        let mantissas = (0..(9.0 / u).round() as usize)
-            .map(|k| 1.0 + k as f64 * u)
-            .collect();
-        ((10.0 / (10.0 - u)).log10(), mantissas)
-    });
+    // (Made one at a time, so that only the levels in use are.)
+    let fine = [1.0, 0.5, 0.1, 0.05, 0.01, 0.005, 0.001]
+        .into_iter()
+        .map(|u: f64| {
+            let mantissas = (0..(9.0 / u).round() as usize)
+                .map(|k| 1.0 + k as f64 * u)
+                .collect();
+            ((10.0 / (10.0 - u)).log10(), mantissas)
+        });
     let levels = [(1.0, vec![1.0]), (2f64.log10(), vec![1.0, 2.0, 5.0])]
         .into_iter()
         .chain(fine);

@@ -1,5 +1,5 @@
 //! Studies of the designs over many specifications, which take minutes: each is run by name,
-//! `cargo test --release <name> -- --ignored --nocapture`.  MATH.md 2.9, 3.6 and 3.8 report
+//! `cargo test --release <name> -- --ignored --nocapture`.  MATH.md 5, 6.6 and 6.8 report
 //! them.
 
 use super::tests::*;

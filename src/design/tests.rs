@@ -30,7 +30,7 @@ pub(super) fn violations(s: &Solution, sp: Spec) -> [f64; 3] {
         if w <= sp.wc {
             worst[0] = worst[0].max(1.0 - h.re);
         }
-        // (A limit's response is infinite at a logarithm: MATH.md 3.8.)
+        // (A limit's response is infinite at a logarithm: MATH.md 6.7.)
         if w >= sp.wc && h.is_finite() {
             worst[1] = worst[1].max(sp.k() - margin(h / sp.c(w)).max(0.0));
         }
@@ -200,9 +200,57 @@ fn reports_failures() {
     assert_eq!(stopped.err(), Some(Failure::Cancelled));
 }
 
+/// No filter of any length keeps the gain floor and stability with a J below `least_inertia`.
+/// That is a sum which is never more than the bound it is of, I1 / ((1 - k) I2): here against
+/// the two integrals as an independent program has them, to nine digits.  A specification
+/// below it is refused at once, and no design that these tests make is.
+#[test]
+fn least_inertia_is_a_lower_bound() {
+    for (sp, bound) in [
+        (spec(0.01, 30.0, 5.0, NONE, 0.0), 6.8121922),
+        (spec(0.05, 60.0, 3.0, NONE, 1.0), 449.86771),
+        (spec(0.02, 45.0, 4.0, NONE, 0.5), 108.39907),
+        (spec(0.001, 10.0, 20.0, NONE, 2.0), 34.070779),
+        (spec(0.2, 80.0, 2.0, NONE, 0.0), 933.53595),
+        (spec(0.01, 30.0, 5.0, NONE, 100.0), 3037.8592),
+        (spec(0.3, 5.0, 1.5, NONE, 0.0), 0.10762479),
+    ] {
+        let j = sp.least_inertia();
+        assert!(0.85 * bound < j && j < bound, "{sp:?}: {j} against {bound}");
+        let refused = design(sp, 16, false, false, || true).err() == Some(Failure::Infeasible);
+        assert_eq!(refused, sp.j < j, "{sp:?}");
+    }
+}
+
+/// A design of many taps that is made while dragging has its far taps made of tapered waves
+/// (MATH.md 4.6).  It keeps its constraints as any dragged design does, and the final design,
+/// which has every tap to itself, has little less energy.
+#[test]
+fn tapered_waves_cost_little() {
+    for (taps, sp) in [
+        (210, spec(0.05, 30.0, 5.0, NONE, 0.0)), // a knot that rounds to the last tap
+        (256, spec(0.02, 45.0, 4.0, NONE, 0.5)),
+        (512, spec(0.01, 30.0, 10.0, NONE, 1.0)),
+        (1024, spec(0.01, 30.0, 5.0, 8.0, 1.0)), // under a ceiling
+    ] {
+        let [dragged, last] =
+            [false, true].map(|fine| design(sp, taps, false, fine, || false).unwrap());
+        let [g, m, c] = violations(&dragged, sp);
+        assert!(
+            g < 1.5e-4 && m < 1.5e-4 && c < 1.5e-4,
+            "{taps} taps: gain {g}, margin {m}, ceiling {c}"
+        );
+        let (dragged, last) = (dragged.energy(), last.energy());
+        assert!(
+            dragged < 1.005 * last,
+            "{taps} taps: {dragged} against {last}"
+        );
+    }
+}
+
 /// Designs that a first design of 16 taps made from nothing does not lead to, and that are made
 /// all the same: by a first design of another size, or from the design of another
-/// specification (MATH.md 2.3).
+/// specification (MATH.md 4.5).
 #[test]
 fn designs_are_made_another_way() {
     let energy = |sp, taps| design(sp, taps, false, true, || false).map(|s| s.energy());
@@ -309,7 +357,7 @@ fn limit_matches_references() {
 }
 
 /// The limit runs along the edge of the stable region as far as plain designs of many taps do,
-/// and leaves it at a corner where they do: at its door (MATH.md 3.3).
+/// and leaves it at a corner where they do: at its door (MATH.md 6.2).
 #[test]
 fn limit_leaves_the_edge_at_its_door() {
     // The gain over the disc's radius.
@@ -595,7 +643,6 @@ fn warped_basis_is_orthonormal() {
         delay: 0.0,
         warp: 7.3,
         tails: vec![],
-        fir: h.clone(),
     };
     let n = 400_000;
     let mean: f64 = (0..n)

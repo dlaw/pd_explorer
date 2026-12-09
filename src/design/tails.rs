@@ -1,6 +1,6 @@
 //! The tails that continue a design past its taps, to model the infinite-tap limit: their
 //! shapes, the warped axis they are made on, their inner products, and the polylogarithm and
-//! zeta function that sum them (MATH.md 3 and 4).
+//! zeta function that sum them (MATH.md 6 and its appendix).
 
 use super::*;
 
@@ -47,10 +47,13 @@ impl Tail {
 /// The frequency warp tan(p/2) = r tan(w/2) of [0, pi] onto itself, which stretches the low
 /// frequencies by r; 1/r undoes it.  It belongs to the discrete Laguerre functions whose pole a has
 /// (1 + a) / (1 - a) = r: an orthonormal basis of the causal sequences, whose k-th function has the
-/// response envelope(p) e^{-jkp} at the warped frequency p.  So a filter with coefficients c in
-/// that basis has the energy sum c[k]^2, and its response is the envelope times the plain response
-/// of c at p.
+/// response envelope(p) e^{-jkp} at the warped frequency p, before any delay.  So a filter with
+/// coefficients c in that basis has the energy sum c[k]^2, and its response is the envelope times
+/// sum c[k] e^{-jkp}, times the delay's e^{-jw delay}.
 pub(super) fn warp(r: f64, w: f64) -> f64 {
+    if r == 1.0 {
+        return w; // exactly, and at once: every plain design's axis
+    }
     2.0 * (r * (w / 2.0).sin()).atan2((w / 2.0).cos())
 }
 
@@ -77,7 +80,7 @@ pub(super) fn pairs(wc: f64, wx: f64) -> Vec<(f64, f64)> {
 
 /// The tails that model the infinite-tap limit past `taps` coefficients, for the gain floor's edge
 /// at the warped frequency wc and the door at about wx, with power laws at the door if `door`.
-/// MATH.md 3 derives them.
+/// MATH.md 6 derives them.
 pub(super) fn tail_model(spec: &Spec, wc: f64, wx: f64, door: bool, taps: usize) -> Vec<Tail> {
     // Power laws at wc, in both phases, by order.  Where the gain floor's line meets the edge of
     // the stable region at the angle psi, the response turns from one onto the other: a junction
@@ -257,7 +260,7 @@ impl Polylog {
 
 /// The Riemann zeta function for real s != 1: Euler-Maclaurin summation from n = 13 for s >= 0, and
 /// the functional equation for s < 0.
-pub(super) fn zeta(s: f64) -> f64 {
+fn zeta(s: f64) -> f64 {
     if s < 0.0 {
         return 2f64.powf(s)
             * PI.powf(s - 1.0)

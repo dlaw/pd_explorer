@@ -1,10 +1,10 @@
 //! The least energy within a set of cuts, by Goldfarb and Idnani's dual active-set method
-//! (MATH.md 2.4).
+//! (MATH.md 3).
 
 use super::*;
 
-/// One linear constraint on a design's variables, row . x >= rhs: a half-plane for the delayed
-/// response at the frequency w of the design's axis.
+/// One linear constraint on a design's variables, row . x >= rhs: a half-plane for the response
+/// at the frequency w of the design's axis.
 pub(super) struct Cut {
     pub(super) row: Vec<f64>,
     pub(super) rhs: f64,
@@ -41,14 +41,14 @@ impl Cut {
 }
 
 /// How far a cut may be broken and still count as kept: rounding.
-pub(super) const SLACK: f64 = 1e-10;
+const SLACK: f64 = 1e-10;
 /// A cut's normal counts as a combination of the working set's when less than this part of its
 /// squared length is left at right angles to them: what rounding leaves of a difference of
 /// squares.  Where the normals are kept orthonormal that is found directly, and far less will do.
-pub(super) const DEPENDENT: [f64; 2] = [1e-11, 1e-20];
+const DEPENDENT: [f64; 2] = [1e-11, 1e-20];
 
 /// A solve that is still bringing cuts in after this many passes over them has failed.
-pub(super) const PASSES: usize = 1000;
+const PASSES: usize = 1000;
 
 /// Goldfarb and Idnani's dual active-set method for
 ///

@@ -1,7 +1,6 @@
 //! Minimum-energy filter design: minimize sum h[n]^2 over causal real h subject to Re H >= 1 on [0,
-//! wc], robust stability on [wc, pi], and |H| <= hmax at all frequencies.  The first two apply to
-//! the filter followed by a delay: there H stands for e^{-jw delay} H.  MATH.md derives everything
-//! here.
+//! wc], robust stability on [wc, pi], and |H| <= hmax at all frequencies.  H is the response of the
+//! filter followed by a delay, sum h[n] e^{-jw (n + delay)}.  MATH.md derives everything here.
 //!
 //! Robust stability is |1 + G H| >= sin(theta) for every plant G with Im G < 0 and |G| < 1 / (J
 //! f^2), f = w / pi.  At one frequency it allows H a cone of phase (theta to 180 deg - theta, at
@@ -52,7 +51,7 @@ pub struct Spec {
     pub theta: f64, // the stability margin is its sine; radians
     pub j: f64,     // the plant's gain is below 1 / (j f^2), f = w / pi
     pub hmax: f64,  // infinite for no ceiling
-    pub delay: f64, // samples of delay after the filter, which the gain floor and stability include
+    pub delay: f64, // samples of delay after the filter, which H includes
 }
 
 impl Spec {
@@ -80,6 +79,63 @@ impl Spec {
             Some((c * (1.0 + Complex64::from_polar(k, psi)), psi))
         }
     }
+
+    /// A J below which no filter of any length keeps the gain floor and stability, whatever its
+    /// ceiling (MATH.md 1.5): 0 where the bound does not apply.  It is I1 / ((1 - k) I2), for
+    /// the integrals of a weight over [0, wc] and, times f^2, over [wc, pi].  The weight is the
+    /// product of a(w) = cos(w / 2)^2c and b(w) = (2 |cos w - cos wc|)^-beta, each of which rises
+    /// or falls all the way across either band.  So a sum over cells of each one's least value
+    /// in the cell is below I1, and a sum of the greatest is above I2, however coarse the cells:
+    /// the bound errs only towards 0.  The cells close in on wc, where b is infinite, and on pi,
+    /// where a is if it rises; the last piece next to each is bounded in closed form.
+    fn least_inertia(&self) -> f64 {
+        let (wc, beta) = (self.wc, (0.5 + self.theta / PI - 1e-9).min(0.97));
+        let c = self.delay - 1.0 + beta;
+        if 2.0 * c < -0.97 || !(1e-7..PI - 1e-3).contains(&wc) {
+            return 0.0;
+        }
+        // As a part of what it is at wc, which keeps a long delay's within range.
+        let a = |w: f64| ((w / 2.0).cos() / (wc / 2.0).cos()).powf(2.0 * c);
+        let b = |w: f64| (4.0 * ((w + wc) / 2.0).sin() * ((w - wc).abs() / 2.0).sin()).powf(-beta);
+        // Points from `from` towards `to`: `even` of them over the first half of the way, then
+        // each 0.06 of what is left closer, down to `stop` of it.
+        let cells = |from: f64, to: f64, even: usize, stop: f64| {
+            let first = (0..even).map(move |i| from + 0.5 * (to - from) * i as f64 / even as f64);
+            let gaps = std::iter::successors(Some(0.5 * (to - from)), |d| Some(0.94 * d));
+            first.chain(
+                gaps.take_while(move |d| d.abs() > stop)
+                    .map(move |d| to - d),
+            )
+        };
+        // The integral of (s t)^-beta over a piece of width d beside wc, where t is the distance
+        // from wc.  A sine over its angle only falls, so b's integral is no less than that with
+        // s = 2 M, M the most of sin((w + wc) / 2) there, and no more than that with s = 4 m
+        // sin(d / 2) / d, m the least.
+        let piece = |d: f64, s: f64| (s * d).powf(-beta) * d / (1.0 - beta);
+        let below: Vec<f64> = cells(0.0, wc, 64, 1e-4 * wc).collect();
+        let under = wc - below[below.len() - 1];
+        let i1 = a(wc - under).min(1.0) * piece(under, 2.0 * (wc.sin() + under).min(1.0))
+            + (below.windows(2))
+                .map(|w| (w[1] - w[0]) * a(w[0]).min(a(w[1])) * b(w[0]))
+                .sum::<f64>();
+        // Above wc the cells go the other way: out from wc, and then on to pi.
+        let mid = (wc + PI) / 2.0;
+        let mut above: Vec<f64> = cells(PI, wc, 0, 1e-4 * wc.min(PI - wc)).collect();
+        above.reverse();
+        above.extend(cells(mid, PI, 96, 1e-4 * (PI - mid)));
+        let (first, last) = (above[0] - wc, PI - above[above.len() - 1]);
+        let least = wc.sin().min((wc + first).sin());
+        let near = piece(first, 4.0 * least * (first / 2.0).sin() / first);
+        // On the last piece cos(w / 2) is at least (pi - w) / last of what it is at the piece's
+        // start, by the same token: where a rises, that bounds it by a power that is integrated.
+        let far = last * a(PI - last) * b(PI - last) / (2.0 * c + 1.0).min(1.0);
+        let i2 = a(above[0]).max(1.0) * near * (above[0] / PI).powi(2)
+            + far
+            + (above.windows(2))
+                .map(|w| (w[1] - w[0]) * a(w[0]).max(a(w[1])) * b(w[0]) * (w[1] / PI).powi(2))
+                .sum::<f64>();
+        (1.0 - 1e-5) * i1 / ((1.0 - self.k()) * i2)
+    }
 }
 
 /// The stability margin of the response H = c u: the least |1 + G H| over the plants G with Im G <
@@ -88,7 +144,7 @@ impl Spec {
 /// edge reaches that far (the cone), from the nearer end of the edge where it does not (the
 /// fillets), and from its arc where u is below the real axis (the disc).  There it is counted
 /// negative by as much as the half-disc reaches past -1.
-pub fn margin(u: Complex64) -> f64 {
+fn margin(u: Complex64) -> f64 {
     if u.im <= 0.0 {
         1.0 - u.norm()
     } else if u.norm() >= u.re.abs() / u.norm() {
@@ -102,7 +158,8 @@ pub fn margin(u: Complex64) -> f64 {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Failure {
     // No design was found.  The stable region is not convex, so that is a proof that there is
-    // none only where the gain floor and the ceiling alone rule one out.
+    // none only where J is below `Spec::least_inertia`, or the gain floor and the ceiling alone
+    // rule one out.
     Infeasible,
     Numerical, // neither a reliable design nor cuts that no variables satisfy
     Cancelled,
@@ -110,12 +167,12 @@ pub enum Failure {
 
 #[derive(Clone)]
 pub struct Solution {
-    pub h: Vec<f64>, // the taps (of a design with tails: its first coefficients in the warped basis)
-    pub delay: f64,  // the delay it was designed for
-    warp: f64,       // r of the frequency axis it was designed on: 1 unless it has tails
+    // The taps.  Of a design with tails: its first coefficients in the warped basis, less the
+    // tails' terms there, so that the response can use the tails' full sums.
+    pub h: Vec<f64>,
+    pub delay: f64,          // the delay it was designed for
+    warp: f64,               // r of the frequency axis it was designed on: 1 unless it has tails
     tails: Vec<(Tail, f64)>, // each tail with its amplitude
-    // h minus the tails' terms for n < taps, so that the response can use the tails' full sums.
-    fir: Vec<f64>,
 }
 
 impl Solution {
@@ -126,8 +183,8 @@ impl Solution {
             .map(|(t, _)| warp(1.0 / self.warp, t.w0))
     }
 
-    /// The response of the filter followed by its delay, e^{-jw delay} H(e^{jw}): infinite within a
-    /// relative 1e-9 of a log singularity (so plots skip it).
+    /// The response H, of the filter followed by its delay: infinite within a relative 1e-9 of a
+    /// log singularity (so plots skip it).
     pub fn response(&self, w: f64) -> Complex64 {
         if self.singularities().any(|w0| (w - w0).abs() < 1e-9 * w0) {
             return Complex64::new(f64::INFINITY, 0.0);
@@ -136,7 +193,7 @@ impl Solution {
         let tails = self.tails.iter().map(|(t, c)| c * t.response(p));
         Complex64::cis(-w * self.delay)
             * envelope(self.warp, p)
-            * (horner(&self.fir, Complex64::cis(-p)) + tails.sum::<Complex64>())
+            * (horner(&self.h, Complex64::cis(-p)) + tails.sum::<Complex64>())
     }
 
     /// sum h[n]^2 over taps and tails.
@@ -148,7 +205,10 @@ impl Solution {
             .flat_map(|i| (0..c.len()).map(move |j| (i, j)))
             .map(|(i, j)| c[i] * g[i][j] * c[j])
             .sum();
-        self.h.iter().map(|v| v * v).sum::<f64>() + quad
+        // The coefficients with the tails' terms put back.
+        let term = |n: usize| (self.tails.iter().map(|(t, c)| c * t.term(n))).sum::<f64>();
+        let head = |n: usize| (self.h[n] + if n == 0 { 0.0 } else { term(n) }).powi(2);
+        (0..self.h.len()).map(head).sum::<f64>() + quad
     }
 }
 
@@ -163,7 +223,7 @@ pub fn fillet(theta: f64, t: f64) -> Complex64 {
 /// all of it, so a dozen do while dragging.  A final design gets more, and more again under a
 /// ceiling, which makes the response turn where no tail is.  A delay turns the response faster
 /// the higher it reaches, which the coefficients have to follow: half as many again for each
-/// sample of it, up to four (MATH.md 3.6).
+/// sample of it, up to four (MATH.md 6.6).
 pub fn limit_taps(spec: &Spec, fine: bool) -> usize {
     let taps = match (fine, spec.hmax.is_finite()) {
         (false, _) => 12,
@@ -183,6 +243,9 @@ pub fn design(
     fine: bool,
     cancelled: impl Fn() -> bool,
 ) -> Result<Solution, Failure> {
+    if spec.j < spec.least_inertia() {
+        return Err(Failure::Infeasible);
+    }
     designed(spec, taps, limit, fine, true, &cancelled).map(|a| a.design)
 }
 
@@ -261,7 +324,7 @@ fn designed(
 /// It is made in stages.  The first design is held to no more than a dragged one is, and is of
 /// few taps or, for a limit, without tails at the door.  The design as a dragged one is held
 /// is made from that: a plain design with all its taps, and a limit as the best of the trials
-/// that look for its door (MATH.md 3.6).  A final design is made from the dragged one.
+/// that look for its door (MATH.md 6.6).  A final design is made from the dragged one.
 fn made(
     spec: Spec,
     taps: usize,
@@ -276,24 +339,28 @@ fn made(
     if spec.hmax < spec.corner().map_or(1.0, |(h, _)| h.norm()) {
         return Err(Failure::Infeasible);
     }
-    let make = |size: usize, fine: bool, door: Option<f64>, from: Option<&Anchor>| {
-        let mut model = Model::new(spec, size, limit, fine, door);
-        exchange(&mut model, from, STEPS[fine as usize], &cancelled)
+    // A stage of the design, held to what a final design is if `finely`.  While dragging, a
+    // design of many taps has fewer variables than taps (see `Model::tapered`).
+    let make = |size: usize, finely: bool, door: Option<f64>, from: Option<&Anchor>| {
+        let mut model = Model::new(spec, size, limit, finely, door);
+        if !fine {
+            model = model.tapered();
+        }
+        exchange(&mut model, from, STEPS[finely as usize], &cancelled)
     };
-    // The sizes of a first design.  A plain design made from nothing has SHORT.1 taps first, or
-    // its own if it has fewer; where that has no design, each longer size of the ladder in turn
-    // (about 1.4 times the last, up to SHORT.2), and then each shorter one.  Made from a design,
-    // it has its own taps.  A limit's is as many coefficients as it is given, and then twice and
-    // four times as many, up to MOST.
-    let next = |n: &usize| Some(n + n / if n.is_power_of_two() { 2 } else { 3 });
-    let ladder = || std::iter::successors(Some(SHORT.0), next).take_while(|n| *n <= SHORT.2);
+    // The sizes of a first design.  A plain design made from nothing has the fifth of SHORT
+    // first, or its own taps if it has fewer; where that has no design, each longer size in
+    // turn, and then each shorter one.  Made from a design, it has its own taps.  A limit's is
+    // as many coefficients as it is given, and then twice and four times as many, up to MOST.
     let mut sizes: Vec<usize> = match (limit, from) {
         (true, _) => [1, 2, 4].map(|by| (by * taps).min(taps.max(MOST))).to_vec(),
         (false, Some(_)) => vec![taps],
         (false, None) => {
-            let longer = ladder().filter(|n| *n >= SHORT.1).map(|n| n.min(taps));
-            let shorter: Vec<usize> = ladder().filter(|n| *n < SHORT.1.min(taps)).collect();
-            longer.chain(shorter.into_iter().rev()).collect()
+            let (shorter, longer) = SHORT.split_at(4);
+            let shorter = shorter.iter().rev().filter(|n| **n < taps);
+            (longer.iter().map(|n| *n.min(&taps)))
+                .chain(shorter.copied())
+                .collect()
         }
     };
     sizes.dedup();
@@ -322,18 +389,17 @@ fn made(
             // first.  Each keeps the constraints, so the one of least energy has the best
             // door of them, and is the limit if it has less energy than the first.
             let first = first.as_ref().unwrap();
-            let trials = std::cell::RefCell::new(vec![]);
+            let mut trials = vec![];
             let energy = |x: f64| {
                 let door = over * x.exp();
                 let trial = make(taps, false, Some(door), Some(first));
                 let energy = trial.as_ref().map_or(f64::INFINITY, |a| a.energy);
-                let trial = trial.map(|trial| (x, door, trial));
-                trials.borrow_mut().extend(trial);
+                trials.extend(trial.map(|trial| (x, door, trial)));
                 energy
             };
             let within = ((1.001 * spec.wc / over).ln(), (0.999 * PI / over).ln());
             let x = least(DOOR, within, energy);
-            let mut trials = trials.into_inner().into_iter();
+            let mut trials = trials.into_iter();
             match trials.find(|t| t.0 == x && t.2.energy < first.energy) {
                 Some((_, door, trial)) => (Some(door), Ok(trial)),
                 None if cancelled() => return Err(Failure::Cancelled),
@@ -376,8 +442,7 @@ fn made(
 }
 
 /// The constraints, as they are indexed throughout: the gain floor Re H >= 1 on [0, wc], robust
-/// stability on [wc, pi], and the ceiling |H| <= hmax everywhere.  The first two are of the
-/// delayed response.
+/// stability on [wc, pi], and the ceiling |H| <= hmax everywhere.
 const GAIN: usize = 0;
 const STABLE: usize = 1;
 const CEILING: usize = 2;
@@ -398,9 +463,8 @@ const ROUNDS: usize = 100;
 /// this part, or this many times: while dragging, and for a final design.
 const GAINED: [f64; 2] = [1e-3, 1e-6];
 const STEPS: [usize; 2] = [4, 40];
-/// The sizes of a plain design's first design (see `made`): the least, the one tried first, and
-/// the greatest.
-const SHORT: (usize, usize, usize) = (4, 16, 384);
+/// The sizes of a plain design's first design (see `made`), each about 1.4 times the last.
+const SHORT: [usize; 14] = [4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384];
 /// A limit that has no design with the coefficients it is given is tried with twice and four
 /// times as many, but no more than this.
 const MOST: usize = 96;
@@ -460,18 +524,9 @@ fn exchange(
     };
     // The anchor, once it is a solution of this exchange and no longer `from`: its variables, the
     // same made ready, and where it goes over.  Once `steps` is not 0 it is a design, the last
-    // made here, which is then the outcome if the exchange fails.
+    // made here, which is then the outcome when the exchange ends, as it does by a failure.
     type Own = Option<(Vec<f64>, Vec<f64>, f64)>;
     let (mut anchor, mut steps): (Own, usize) = (None, 0);
-    let last = |model: &Model, anchor: Own, steps: usize, failure: Failure| match anchor {
-        // The variables' energy is r times the design's.
-        Some((x, _, over)) if steps > 0 => Ok(Anchor {
-            design: model.solution(&x),
-            over,
-            energy: dot(&x, &x) / model.r,
-        }),
-        _ => Err(failure),
-    };
     // The anchor's response at a point and where it goes over, if there is an anchor.
     let anchored = |model: &Model, anchor: &Own, point: &Point| {
         let own = (anchor.as_ref()).map(|(_, y, over)| (model.at(y, point, None), *over));
@@ -508,16 +563,16 @@ fn exchange(
     // never left for later.  Its cut depends on where the response is, and one that is put off
     // has to be made again, for another direction.
     let (mut threshold, mut rounds) = (0.0f64, 0);
-    loop {
+    let failure = loop {
         if cancelled() {
             return Err(Failure::Cancelled);
         }
         rounds += 1;
         match work.solve(threshold / 4.0, cancelled) {
             Err(Failure::Cancelled) => return Err(Failure::Cancelled),
-            Err(failure) => return last(model, anchor, steps, failure),
+            Err(failure) => break failure,
             Ok(()) if rounds > ROUNDS || work.x.iter().any(|x| !x.is_finite()) => {
-                return last(model, anchor, steps, Failure::Numerical);
+                break Failure::Numerical;
             }
             Ok(()) => {}
         }
@@ -578,7 +633,7 @@ fn exchange(
         }
         if worst.iter().any(|w| *w > 1.0) {
             // A peak that the grid shows and `refine` cannot find again.
-            return last(model, anchor, steps, Failure::Numerical);
+            break Failure::Numerical;
         }
         // A design, which is the next anchor if it has enough less energy than the last.
         let energy = dot(&x, &x);
@@ -591,10 +646,19 @@ fn exchange(
             anchor = Some((x, y, over));
         }
         if gained < GAINED[fine] * energy || steps >= most {
-            return last(model, anchor, steps, Failure::Numerical);
+            break Failure::Numerical;
         }
         let (_, y, over) = anchor.as_ref().unwrap();
         work = model.remake(work, y, *over);
         threshold = 0.0;
+    };
+    match anchor {
+        // The variables' energy is r times the design's.
+        Some((x, _, over)) if steps > 0 => Ok(Anchor {
+            design: model.solution(&x),
+            over,
+            energy: dot(&x, &x) / model.r,
+        }),
+        _ => Err(failure),
     }
 }
